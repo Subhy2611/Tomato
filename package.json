@@ -4,11 +4,13 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-  "dev": "tsx watch src/server.ts",
-  "build": "tsc",
-  "start": "node dist/server.js",
-  "test": "vitest run",
-  "db:check": "tsx src/database/check-db.ts"
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "test": "vitest run",
+    "db:check": "tsx src/database/check-db.ts",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration"
   },
   "keywords": [],
   "author": "",
@@ -39,11 +41,11 @@
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
-    },
-    "overrides": {
-      "prisma": {
-        "deepmerge-ts": "8.0.2",
-        "effect": "3.22.1"
-      }
+  },
+  "overrides": {
+    "prisma": {
+      "deepmerge-ts": "8.0.2",
+      "effect": "3.22.1"
     }
+  }
 }
