@@ -1,5 +1,6 @@
 
 import { randomUUID } from "node:crypto";
+
 import {
   afterEach,
   beforeEach,
@@ -9,15 +10,19 @@ import {
 } from "vitest";
 
 import { prisma } from "../../src/database/prisma";
+
 import {
   createOrder,
+  updateOrderStatus,
   OrderServiceError,
 } from "../../src/modules/orders/order.service";
+
 import type { CreateOrderInput } from "../../src/modules/orders/order.schemas";
 
 describe("Order Service Integration Tests", () => {
   let customerId: string;
   let restaurantOwnerId: string;
+  let adminId: string;
   let restaurantId: string;
 
   const idempotencyKey = () => `test-${randomUUID()}`;
@@ -63,6 +68,17 @@ describe("Order Service Integration Tests", () => {
 
     restaurantOwnerId = restaurantOwner.id;
 
+    const admin = await prisma.user.create({
+      data: {
+        name: "Test Admin",
+        email: `admin-${randomUUID()}@test.local`,
+        passwordHash: "test-hash",
+        role: "ADMIN",
+      },
+    });
+
+    adminId = admin.id;
+
     const restaurant = await prisma.restaurant.create({
       data: {
         userId: restaurantOwnerId,
@@ -85,17 +101,45 @@ describe("Order Service Integration Tests", () => {
     const orderIds = orders.map((order) => order.id);
 
     if (orderIds.length > 0) {
+      await prisma.outboxEvent.deleteMany({
+        where: {
+          aggregateId: {
+            in: orderIds,
+          },
+        },
+      });
+
+      await prisma.dispatchOffer.deleteMany({
+        where: {
+          orderId: {
+            in: orderIds,
+          },
+        },
+      });
+
+      await prisma.deliveryAssignment.deleteMany({
+        where: {
+          orderId: {
+            in: orderIds,
+          },
+        },
+      });
+
       await prisma.paymentEvent.deleteMany({
         where: {
           payment: {
-            orderId: { in: orderIds },
+            orderId: {
+              in: orderIds,
+            },
           },
         },
       });
 
       await prisma.payment.deleteMany({
         where: {
-          orderId: { in: orderIds },
+          orderId: {
+            in: orderIds,
+          },
         },
       });
     }
@@ -117,7 +161,7 @@ describe("Order Service Integration Tests", () => {
     await prisma.user.deleteMany({
       where: {
         id: {
-          in: [customerId, restaurantOwnerId],
+          in: [customerId, restaurantOwnerId, adminId],
         },
       },
     });
@@ -128,12 +172,27 @@ describe("Order Service Integration Tests", () => {
     restaurantId,
   });
 
-  it("creates an order with the correct total", async () => {
-    const result = await createOrder(
+  const createTestOrder = async () => {
+    return createOrder(
       customerId,
       idempotencyKey(),
       getValidInput(),
     );
+  };
+
+  const markPaymentSuccessful = async (orderId: string) => {
+    await prisma.payment.update({
+      where: { orderId },
+      data: { status: "SUCCEEDED" },
+    });
+  };
+
+  // --------------------------------------------------
+  // ORDER CREATION TESTS
+  // --------------------------------------------------
+
+  it("creates an order with the correct total", async () => {
+    const result = await createTestOrder();
 
     expect(result).toMatchObject({
       status: "PLACED",
@@ -262,5 +321,328 @@ describe("Order Service Integration Tests", () => {
 
     expect(orderCount).toBe(1);
     expect(idempotencyCount).toBe(1);
+  });
+
+  // --------------------------------------------------
+  // ORDER STATE MACHINE TESTS
+  // --------------------------------------------------
+
+  it("rejects acceptance when payment is pending", async () => {
+    const order = await createTestOrder();
+
+    await expect(
+      updateOrderStatus(
+        order.id,
+        restaurantOwnerId,
+        "RESTAURANT",
+        { status: "ACCEPTED" },
+      ),
+    ).rejects.toMatchObject({
+      name: "OrderServiceError",
+      statusCode: 409,
+    });
+
+    const savedOrder = await prisma.order.findUnique({
+      where: { id: order.id },
+    });
+
+    expect(savedOrder?.status).toBe("PLACED");
+  });
+
+  it("allows acceptance after successful payment", async () => {
+    const order = await createTestOrder();
+
+    await markPaymentSuccessful(order.id);
+
+    const result = await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "ACCEPTED" },
+    );
+
+    expect(result.status).toBe("ACCEPTED");
+  });
+
+  it("rejects updates from a different restaurant user", async () => {
+    const order = await createTestOrder();
+
+    const anotherRestaurantOwner = await prisma.user.create({
+      data: {
+        name: "Another Restaurant Owner",
+        email: `other-${randomUUID()}@test.local`,
+        passwordHash: "test-hash",
+        role: "RESTAURANT",
+      },
+    });
+
+    try {
+      await expect(
+        updateOrderStatus(
+          order.id,
+          anotherRestaurantOwner.id,
+          "RESTAURANT",
+          { status: "CANCELLED" },
+        ),
+      ).rejects.toMatchObject({
+        name: "OrderServiceError",
+        statusCode: 403,
+      });
+    } finally {
+      await prisma.user.delete({
+        where: { id: anotherRestaurantOwner.id },
+      });
+    }
+  });
+
+  it("rejects a customer from updating restaurant order status", async () => {
+    const order = await createTestOrder();
+
+    await expect(
+      updateOrderStatus(
+        order.id,
+        customerId,
+        "CUSTOMER",
+        { status: "CANCELLED" },
+      ),
+    ).rejects.toMatchObject({
+      name: "OrderServiceError",
+      statusCode: 403,
+    });
+  });
+
+  it("allows admin to update an order", async () => {
+    const order = await createTestOrder();
+
+    const result = await updateOrderStatus(
+      order.id,
+      adminId,
+      "ADMIN",
+      { status: "CANCELLED" },
+    );
+
+    expect(result.status).toBe("CANCELLED");
+  });
+
+  it("rejects invalid forward transitions", async () => {
+    const order = await createTestOrder();
+
+    await expect(
+      updateOrderStatus(
+        order.id,
+        restaurantOwnerId,
+        "RESTAURANT",
+        { status: "READY" },
+      ),
+    ).rejects.toMatchObject({
+      name: "OrderServiceError",
+      statusCode: 409,
+    });
+  });
+
+  it("allows cancellation from PLACED", async () => {
+    const order = await createTestOrder();
+
+    const result = await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "CANCELLED" },
+    );
+
+    expect(result.status).toBe("CANCELLED");
+  });
+
+  it("allows cancellation from ACCEPTED when no rider is assigned", async () => {
+    const order = await createTestOrder();
+
+    await markPaymentSuccessful(order.id);
+
+    await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "ACCEPTED" },
+    );
+
+    const result = await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "CANCELLED" },
+    );
+
+    expect(result.status).toBe("CANCELLED");
+  });
+
+  it("rejects cancellation when an active rider assignment exists", async () => {
+    const order = await createTestOrder();
+
+    const riderUser = await prisma.user.create({
+      data: {
+        name: "Test Rider",
+        email: `rider-${randomUUID()}@test.local`,
+        passwordHash: "test-hash",
+        role: "RIDER",
+      },
+    });
+
+    const rider = await prisma.rider.create({
+      data: {
+        userId: riderUser.id,
+        capacity: 2,
+        activeOrders: 1,
+        isAvailable: true,
+      },
+    });
+
+    try {
+      await prisma.deliveryAssignment.create({
+        data: {
+          orderId: order.id,
+          riderId: rider.id,
+          status: "ACTIVE",
+        },
+      });
+
+      await expect(
+        updateOrderStatus(
+          order.id,
+          restaurantOwnerId,
+          "RESTAURANT",
+          { status: "CANCELLED" },
+        ),
+      ).rejects.toMatchObject({
+        name: "OrderServiceError",
+        statusCode: 409,
+      });
+
+      const savedOrder = await prisma.order.findUnique({
+        where: { id: order.id },
+      });
+
+      expect(savedOrder?.status).toBe("PLACED");
+    } finally {
+      await prisma.deliveryAssignment.deleteMany({
+        where: { orderId: order.id },
+      });
+
+      await prisma.rider.delete({
+        where: { id: rider.id },
+      });
+
+      await prisma.user.delete({
+        where: { id: riderUser.id },
+      });
+    }
+  });
+
+  it("creates one outbox event when an order becomes READY", async () => {
+    const order = await createTestOrder();
+
+    await markPaymentSuccessful(order.id);
+
+    await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "ACCEPTED" },
+    );
+
+    const result = await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "READY" },
+    );
+
+    expect(result.status).toBe("READY");
+
+    const events = await prisma.outboxEvent.findMany({
+      where: {
+        aggregateId: order.id,
+        eventType: "ORDER_READY_FOR_DISPATCH",
+      },
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0].status).toBe("PENDING");
+  });
+
+  it("does not create duplicate outbox events for repeated READY requests", async () => {
+    const order = await createTestOrder();
+
+    await markPaymentSuccessful(order.id);
+
+    await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "ACCEPTED" },
+    );
+
+    await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "READY" },
+    );
+
+    await expect(
+      updateOrderStatus(
+        order.id,
+        restaurantOwnerId,
+        "RESTAURANT",
+        { status: "READY" },
+      ),
+    ).rejects.toMatchObject({
+      name: "OrderServiceError",
+      statusCode: 409,
+    });
+
+    const eventCount = await prisma.outboxEvent.count({
+      where: {
+        aggregateId: order.id,
+        eventType: "ORDER_READY_FOR_DISPATCH",
+      },
+    });
+
+    expect(eventCount).toBe(1);
+  });
+
+  it("allows only one concurrent transition from PLACED", async () => {
+    const order = await createTestOrder();
+
+    const results = await Promise.allSettled([
+      updateOrderStatus(
+        order.id,
+        restaurantOwnerId,
+        "RESTAURANT",
+        { status: "CANCELLED" },
+      ),
+      updateOrderStatus(
+        order.id,
+        restaurantOwnerId,
+        "RESTAURANT",
+        { status: "CANCELLED" },
+      ),
+    ]);
+
+    const successful = results.filter(
+      (result) => result.status === "fulfilled",
+    );
+
+    const failed = results.filter(
+      (result) => result.status === "rejected",
+    );
+
+    expect(successful).toHaveLength(1);
+    expect(failed).toHaveLength(1);
+
+    const savedOrder = await prisma.order.findUnique({
+      where: { id: order.id },
+    });
+
+    expect(savedOrder?.status).toBe("CANCELLED");
   });
 });

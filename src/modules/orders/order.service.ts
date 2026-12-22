@@ -1,9 +1,17 @@
 
 import { createHash } from "node:crypto";
-import { Prisma } from "@prisma/client";
+
+import {
+  Prisma,
+  OrderStatus,
+  PaymentStatus,
+  UserRole,
+} from "@prisma/client";
 
 import { prisma } from "../../database/prisma";
+
 import type { CreateOrderInput } from "./order.schemas";
+import type { UpdateOrderStatusInput } from "./order-status.schemas";
 
 export class OrderServiceError extends Error {
   constructor(
@@ -20,6 +28,15 @@ export interface CreateOrderResult {
   status: "PLACED";
   total: string;
 }
+
+export interface UpdateOrderStatusResult {
+  id: string;
+  status: OrderStatus;
+}
+
+// --------------------------------------------------
+// ORDER CREATION
+// --------------------------------------------------
 
 function calculateTotal(items: CreateOrderInput["items"]) {
   // Convert prices to paise to avoid floating-point money calculations.
@@ -136,7 +153,6 @@ export async function createOrder(
   try {
     return await prisma.$transaction(
       async (tx) => {
-        // Reserve the key inside the same transaction as order creation.
         await tx.idempotencyRecord.create({
           data: {
             scope,
@@ -230,7 +246,6 @@ export async function createOrder(
       error instanceof Prisma.PrismaClientKnownRequestError &&
       error.code === "P2002"
     ) {
-      // Another request may have reserved this key first.
       const existing = await prisma.idempotencyRecord.findUnique({
         where: {
           scope_key: {
@@ -266,4 +281,196 @@ export async function createOrder(
 
     throw error;
   }
+}
+
+// --------------------------------------------------
+// ORDER STATE MACHINE
+// --------------------------------------------------
+
+const allowedTransitions: Record<OrderStatus, OrderStatus[]> = {
+  PLACED: [
+    OrderStatus.ACCEPTED,
+    OrderStatus.CANCELLED,
+  ],
+  ACCEPTED: [
+    OrderStatus.READY,
+    OrderStatus.CANCELLED,
+  ],
+  READY: [
+    OrderStatus.PICKED_UP,
+  ],
+  PICKED_UP: [
+    OrderStatus.DELIVERED,
+  ],
+  DELIVERED: [],
+  CANCELLED: [],
+};
+
+const MAX_TRANSACTION_RETRIES = 3;
+
+export async function updateOrderStatus(
+  orderId: string,
+  userId: string,
+  role: UserRole,
+  input: UpdateOrderStatusInput,
+): Promise<UpdateOrderStatusResult> {
+  const nextStatus = input.status as OrderStatus;
+
+  for (
+    let attempt = 1;
+    attempt <= MAX_TRANSACTION_RETRIES;
+    attempt++
+  ) {
+    try {
+      return await prisma.$transaction(
+        async (tx) => {
+          // Lock the order row to serialize concurrent status updates.
+          const orders = await tx.$queryRaw<
+            Array<{
+              id: string;
+              status: OrderStatus;
+              paymentStatus: PaymentStatus | null;
+              restaurantUserId: string;
+            }>
+          >`
+            SELECT
+              o.id,
+              o.status,
+              p.status AS "paymentStatus",
+              r."userId" AS "restaurantUserId"
+            FROM "Order" o
+            INNER JOIN "Restaurant" r
+              ON r.id = o."restaurantId"
+            LEFT JOIN "Payment" p
+              ON p."orderId" = o.id
+            WHERE o.id = ${orderId}::uuid
+            FOR UPDATE OF o
+          `;
+
+          const order = orders[0];
+
+          if (!order) {
+            throw new OrderServiceError(
+              "Order not found",
+              404,
+            );
+          }
+
+          // Admin can override restaurant ownership.
+          if (
+            role !== UserRole.ADMIN &&
+            (
+              role !== UserRole.RESTAURANT ||
+              order.restaurantUserId !== userId
+            )
+          ) {
+            throw new OrderServiceError(
+              "You cannot update this order",
+              403,
+            );
+          }
+
+          if (
+            !allowedTransitions[order.status].includes(nextStatus)
+          ) {
+            throw new OrderServiceError(
+              `Invalid order transition: ${order.status} to ${nextStatus}`,
+              409,
+            );
+          }
+
+          // Payment must succeed before restaurant acceptance.
+          if (
+            nextStatus === OrderStatus.ACCEPTED &&
+            order.paymentStatus !== PaymentStatus.SUCCEEDED
+          ) {
+            throw new OrderServiceError(
+              "Order cannot be accepted before successful payment",
+              409,
+            );
+          }
+
+          // Never cancel an order with an active rider assignment.
+          if (nextStatus === OrderStatus.CANCELLED) {
+            const activeAssignment =
+              await tx.deliveryAssignment.findFirst({
+                where: {
+                  orderId,
+                  status: "ACTIVE",
+                },
+                select: {
+                  id: true,
+                },
+              });
+
+            if (activeAssignment) {
+              throw new OrderServiceError(
+                "Order cannot be cancelled while a rider is assigned",
+                409,
+              );
+            }
+          }
+
+          await tx.order.update({
+            where: {
+              id: orderId,
+            },
+            data: {
+              status: nextStatus,
+            },
+          });
+
+          // Store dispatch intent in the same transaction.
+          if (nextStatus === OrderStatus.READY) {
+            await tx.outboxEvent.create({
+              data: {
+                eventType: "ORDER_READY_FOR_DISPATCH",
+                aggregateId: orderId,
+                payload: {
+                  orderId,
+                },
+              },
+            });
+          }
+
+          return {
+            id: orderId,
+            status: nextStatus,
+          };
+        },
+        {
+          maxWait: 10_000,
+          timeout: 15_000,
+          isolationLevel:
+            Prisma.TransactionIsolationLevel.Serializable,
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2034" &&
+        attempt < MAX_TRANSACTION_RETRIES
+      ) {
+        // Retry serialization conflicts with a bounded attempt count.
+        continue;
+      }
+
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2034"
+      ) {
+        throw new OrderServiceError(
+          "Order update conflicted with another request. Please retry.",
+          409,
+        );
+      }
+
+      throw error;
+    }
+  }
+
+  throw new OrderServiceError(
+    "Could not update order status. Please retry.",
+    409,
+  );
 }
