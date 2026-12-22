@@ -1,5 +1,6 @@
 
 import express from "express";
+import authRoutes from "./modules/auth/auth.routes";
 
 const app = express();
 
@@ -11,5 +12,7 @@ app.get("/health", (_req, res) => {
     message: "Tomato Live API is running",
   });
 });
+
+app.use("/api/auth", authRoutes);
 
 export default app;
