@@ -91,10 +91,7 @@ export async function getRiderProfile(userId: string) {
   });
 
   if (!rider) {
-    throw new RiderServiceError(
-      "Rider profile not found",
-      404,
-    );
+    throw new RiderServiceError("Rider profile not found", 404);
   }
 
   return rider;
@@ -110,7 +107,6 @@ export async function updateRiderAvailability(
 ) {
   return prisma.$transaction(
     async (tx) => {
-      // Acquire the same rider-row lock used by offer acceptance.
       const lockedRiders = await tx.$queryRaw<
         Array<{ id: string }>
       >`
@@ -123,13 +119,9 @@ export async function updateRiderAvailability(
       const lockedRider = lockedRiders[0];
 
       if (!lockedRider) {
-        throw new RiderServiceError(
-          "Rider profile not found",
-          404,
-        );
+        throw new RiderServiceError("Rider profile not found", 404);
       }
 
-      // Read the latest capacity values after acquiring the lock.
       const rider = await tx.rider.findUnique({
         where: { id: lockedRider.id },
         select: {
@@ -141,10 +133,7 @@ export async function updateRiderAvailability(
       });
 
       if (!rider) {
-        throw new RiderServiceError(
-          "Rider profile not found",
-          404,
-        );
+        throw new RiderServiceError("Rider profile not found", 404);
       }
 
       if (
@@ -183,10 +172,6 @@ export async function updateRiderAvailability(
 // RIDER OFFERS
 // --------------------------------------------------
 
-/**
- * Lists active, unexpired offers belonging to the
- * authenticated rider.
- */
 export async function getRiderOffers(
   userId: string,
   requestedRiderId: string,
@@ -210,7 +195,6 @@ export async function getRiderOffers(
 
   const now = new Date();
 
-  // Expire overdue offers before returning the list.
   await prisma.dispatchOffer.updateMany({
     where: {
       riderId: rider.id,
@@ -260,16 +244,6 @@ export async function getRiderOffers(
 // ACCEPT OFFER
 // --------------------------------------------------
 
-/**
- * Accepts an offer safely.
- *
- * Lock order:
- * 1. Order row
- * 2. Rider row
- *
- * This serializes competing acceptances and protects
- * rider capacity across different orders.
- */
 export async function acceptRiderOffer(
   userId: string,
   requestedRiderId: string,
@@ -294,7 +268,6 @@ export async function acceptRiderOffer(
         return { outcome: "NOT_FOUND" as const };
       }
 
-      // Lock the order first.
       const lockedOrders = await tx.$queryRaw<
         Array<{ id: string }>
       >`
@@ -308,7 +281,6 @@ export async function acceptRiderOffer(
         return { outcome: "NOT_FOUND" as const };
       }
 
-      // Lock the authenticated rider.
       const lockedRiders = await tx.$queryRaw<
         Array<{ id: string }>
       >`
@@ -361,8 +333,6 @@ export async function acceptRiderOffer(
         return { outcome: "NOT_PENDING" as const };
       }
 
-      // Calculate time only after acquiring both locks.
-      // Waiting for another transaction must not extend an offer.
       const now = new Date();
       const freshnessCutoff = new Date(
         now.getTime() - RIDER_OFFLINE_THRESHOLD_MS,
@@ -428,7 +398,8 @@ export async function acceptRiderOffer(
         return { outcome: "RIDER_OFFLINE" as const };
       }
 
-      // Guarded atomic capacity increment.
+      // Atomically increment active orders and mark the
+      // rider unavailable when this assignment fills capacity.
       const capacityUpdate = await tx.rider.updateMany({
         where: {
           id: rider.id,
@@ -455,8 +426,6 @@ export async function acceptRiderOffer(
         return { outcome: "CAPACITY_REACHED" as const };
       }
 
-      // Database unique constraint on orderId protects
-      // against duplicate assignments.
       const assignment =
         await tx.deliveryAssignment.create({
           data: {
@@ -478,7 +447,6 @@ export async function acceptRiderOffer(
         data: { status: "ACCEPTED" },
       });
 
-      // Invalidate every other pending offer for this order.
       await tx.dispatchOffer.updateMany({
         where: {
           orderId: order.id,
@@ -540,10 +508,6 @@ export async function acceptRiderOffer(
 // REJECT OFFER
 // --------------------------------------------------
 
-/**
- * Rejects a pending offer and requests another
- * dispatch attempt for the same order.
- */
 export async function rejectRiderOffer(
   userId: string,
   requestedRiderId: string,
@@ -687,10 +651,6 @@ export async function rejectRiderOffer(
 // RIDER GPS LOCATION
 // --------------------------------------------------
 
-/**
- * PostgreSQL is the authoritative location store.
- * Redis GEO is synchronized after the database commits.
- */
 export async function updateRiderLocation(
   userId: string,
   requestedRiderId: string,
@@ -795,7 +755,6 @@ export async function updateRiderLocation(
     };
   });
 
-  // Synchronize Redis only after PostgreSQL commits.
   try {
     await ensureRedisConnection();
 
