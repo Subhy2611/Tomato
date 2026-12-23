@@ -1,3 +1,4 @@
+
 import { Router } from "express";
 import { UserRole } from "@prisma/client";
 
@@ -6,11 +7,11 @@ import { authenticate, authorize } from "../auth/auth.middleware";
 import {
   createOrderController,
   updateOrderStatusController,
+  getOrderController,
 } from "./order.controller";
 
 const router = Router();
 
-// Customer creates an order.
 router.post(
   "/",
   authenticate,
@@ -18,7 +19,18 @@ router.post(
   createOrderController,
 );
 
-// Restaurant, assigned rider, or admin updates order status.
+router.get(
+  "/:id",
+  authenticate,
+  authorize(
+    UserRole.CUSTOMER,
+    UserRole.RESTAURANT,
+    UserRole.RIDER,
+    UserRole.ADMIN,
+  ),
+  getOrderController,
+);
+
 router.post(
   "/:id/status",
   authenticate,

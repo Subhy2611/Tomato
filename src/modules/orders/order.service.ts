@@ -611,3 +611,83 @@ export async function updateOrderStatus(
     409,
   );
 }
+
+export async function getOrderById(
+  orderId: string,
+  userId: string,
+  role: UserRole,
+) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: {
+      payment: {
+        select: {
+          status: true,
+          amount: true,
+        },
+      },
+      restaurant: {
+        select: {
+          id: true,
+          name: true,
+          userId: true,
+        },
+      },
+      items: true,
+      assignment: {
+        include: {
+          rider: {
+            select: {
+              id: true,
+              userId: true,
+              locations: {
+                orderBy: { recordedAt: "desc" },
+                take: 1,
+                select: {
+                  latitude: true,
+                  longitude: true,
+                  recordedAt: true,
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (!order) {
+    throw new OrderServiceError("Order not found", 404);
+  }
+
+  const authorized =
+    role === UserRole.ADMIN ||
+    (role === UserRole.CUSTOMER && order.customerId === userId) ||
+    (role === UserRole.RESTAURANT && order.restaurant.userId === userId) ||
+    (role === UserRole.RIDER &&
+      order.assignment?.rider.userId === userId);
+
+  if (!authorized) {
+    throw new OrderServiceError("Order not found", 404);
+  }
+
+  return {
+    id: order.id,
+    status: order.status,
+    total: order.total.toFixed(2),
+    currency: order.currency,
+    paymentStatus: order.payment?.status ?? null,
+    restaurant: {
+      id: order.restaurant.id,
+      name: order.restaurant.name,
+    },
+    items: order.items,
+    delivery: {
+      latitude: order.deliveryLat,
+      longitude: order.deliveryLng,
+      riderLocation: order.assignment?.rider.locations[0] ?? null,
+    },
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+  };
+}

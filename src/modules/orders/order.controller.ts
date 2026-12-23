@@ -6,6 +6,7 @@ import {
   OrderServiceError,
   createOrder,
   updateOrderStatus,
+  getOrderById,
 } from "./order.service";
 
 import { createOrderSchema } from "./order.schemas";
@@ -60,6 +61,7 @@ export async function createOrderController(
     return res.status(201).json({
       success: true,
       message: "Order created successfully",
+      data: order,
       order,
     });
   } catch (error) {
@@ -86,7 +88,10 @@ export async function updateOrderStatusController(
   try {
     const orderId = req.params.id;
 
-    if (typeof orderId !== "string" || !uuidSchema.safeParse(orderId).success) {
+    if (
+      typeof orderId !== "string" ||
+      !uuidSchema.safeParse(orderId).success
+    ) {
       return res.status(400).json({
         success: false,
         message: "A valid order ID is required",
@@ -120,6 +125,7 @@ export async function updateOrderStatusController(
     return res.status(200).json({
       success: true,
       message: "Order status updated successfully",
+      data: result,
       order: result,
     });
   } catch (error) {
@@ -131,6 +137,56 @@ export async function updateOrderStatusController(
     }
 
     console.error("Update order status error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
+    });
+  }
+}
+
+export async function getOrderController(
+  req: Request,
+  res: Response,
+) {
+  try {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const parsedId = uuidSchema.safeParse(req.params.id);
+
+    if (!parsedId.success) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid order ID",
+      });
+    }
+
+    const order = await getOrderById(
+      parsedId.data,
+      req.user.id,
+      req.user.role,
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Order retrieved successfully",
+      data: order,
+      order,
+    });
+  } catch (error) {
+    if (error instanceof OrderServiceError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
+    console.error("Get order error:", error);
 
     return res.status(500).json({
       success: false,
