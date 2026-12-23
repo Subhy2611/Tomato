@@ -27,6 +27,50 @@ const baseRedisOptions: RedisOptions = {
  */
 export const redis = new Redis(baseRedisOptions);
 
+let connectionPromise: Promise<void> | null = null;
+
+/**
+ * Ensures the shared Redis connection is ready.
+ * Concurrent callers reuse the same connection attempt.
+ */
+export async function ensureRedisConnection(): Promise<void> {
+  if (redis.status === "ready") {
+    return;
+  }
+
+  if (!connectionPromise) {
+    connectionPromise = (async () => {
+      if (redis.status === "wait") {
+        await redis.connect();
+        return;
+      }
+
+      if (redis.status === "end") {
+        throw new Error("Redis connection has been closed.");
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const onReady = () => {
+          redis.off("error", onError);
+          resolve();
+        };
+
+        const onError = (error: Error) => {
+          redis.off("ready", onReady);
+          reject(error);
+        };
+
+        redis.once("ready", onReady);
+        redis.once("error", onError);
+      });
+    })().finally(() => {
+      connectionPromise = null;
+    });
+  }
+
+  await connectionPromise;
+}
+
 /**
  * Creates an independent Redis connection for BullMQ.
  * BullMQ workers require maxRetriesPerRequest to be null.

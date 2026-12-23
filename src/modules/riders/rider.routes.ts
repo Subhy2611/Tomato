@@ -1,3 +1,4 @@
+
 import { Router } from "express";
 import { UserRole } from "@prisma/client";
 
@@ -9,6 +10,7 @@ import {
 import {
   getRiderProfileController,
   updateRiderAvailabilityController,
+  updateRiderLocationController,
 } from "./rider.controller";
 
 const router = Router();
@@ -26,6 +28,11 @@ router.get(
 router.patch(
   "/me/availability",
   updateRiderAvailabilityController,
+);
+
+router.post(
+  "/:id/location",
+  updateRiderLocationController,
 );
 
 export default router;

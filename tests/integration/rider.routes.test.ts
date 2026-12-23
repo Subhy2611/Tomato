@@ -1,3 +1,4 @@
+
 import { randomUUID } from "node:crypto";
 import jwt from "jsonwebtoken";
 import request from "supertest";
@@ -12,12 +13,19 @@ import {
 
 import app from "../../src/app";
 import { prisma } from "../../src/database/prisma";
+import {
+  redis,
+  ensureRedisConnection,
+} from "../../src/config/redis";
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
 if (!JWT_SECRET || JWT_SECRET.length < 32) {
   throw new Error("JWT_SECRET is missing or invalid");
 }
+
+const RIDER_GEO_KEY = "tomato:riders:geo";
+const RIDER_GEO_FRESHNESS_KEY = "tomato:riders:geo:freshness";
 
 describe("Rider API Integration Tests", () => {
   let riderUserId: string;
@@ -32,6 +40,24 @@ describe("Rider API Integration Tests", () => {
       JWT_SECRET!,
       { expiresIn: 3600 },
     );
+
+  const gpsPayload = (
+    recordedAt = new Date().toISOString(),
+  ) => ({
+    latitude: 23.6739,
+    longitude: 86.9524,
+    recordedAt,
+  });
+
+  const updateLocation = (
+    payload: ReturnType<typeof gpsPayload>,
+    requestedRiderId = riderId,
+    token = riderToken,
+  ) =>
+    request(app)
+      .post(`/api/riders/${requestedRiderId}/location`)
+      .set("Authorization", `Bearer ${token}`)
+      .send(payload);
 
   beforeEach(async () => {
     const riderUser = await prisma.user.create({
@@ -72,14 +98,31 @@ describe("Rider API Integration Tests", () => {
   });
 
   afterEach(async () => {
-    await prisma.rider.deleteMany({
-      where: { userId: riderUserId },
-    });
+    // Remove only this test rider's Redis GEO entries.
+    if (riderId) {
+      await ensureRedisConnection();
+
+      await redis.zrem(
+        RIDER_GEO_KEY,
+        riderId,
+      );
+
+      await redis.zrem(
+        RIDER_GEO_FRESHNESS_KEY,
+        riderId,
+      );
+    }
+
+    if (riderUserId) {
+      await prisma.rider.deleteMany({
+        where: { userId: riderUserId },
+      });
+    }
 
     await prisma.user.deleteMany({
       where: {
         id: {
-          in: [riderUserId, customerUserId],
+          in: [riderUserId, customerUserId].filter(Boolean),
         },
       },
     });
@@ -232,5 +275,200 @@ describe("Rider API Integration Tests", () => {
       .set("Authorization", `Bearer ${riderToken}`);
 
     expect(response.status).toBe(404);
+  });
+
+  // M3.3 GPS integration tests
+
+  it("accepts a valid GPS update and persists it in PostgreSQL and Redis", async () => {
+    const recordedAt = new Date().toISOString();
+
+    const response = await updateLocation(
+      gpsPayload(recordedAt),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      success: true,
+      rider: {
+        riderId,
+        latitude: 23.6739,
+        longitude: 86.9524,
+        duplicate: false,
+      },
+    });
+
+    const savedLocation = await prisma.riderLocation.findFirst({
+      where: { riderId },
+      orderBy: { recordedAt: "desc" },
+    });
+
+    expect(savedLocation).not.toBeNull();
+    expect(savedLocation?.latitude).toBe(23.6739);
+    expect(savedLocation?.longitude).toBe(86.9524);
+
+    const updatedRider = await prisma.rider.findUnique({
+      where: { id: riderId },
+    });
+
+    expect(updatedRider?.lastSeenAt?.getTime()).toBe(
+      new Date(recordedAt).getTime(),
+    );
+
+    await ensureRedisConnection();
+
+    const redisPosition = await redis.geopos(
+      RIDER_GEO_KEY,
+      riderId,
+    );
+
+    expect(redisPosition[0]).not.toBeNull();
+    expect(Number(redisPosition[0]![0])).toBeCloseTo(
+      86.9524,
+      4,
+    );
+    expect(Number(redisPosition[0]![1])).toBeCloseTo(
+      23.6739,
+      4,
+    );
+
+    const redisTimestamp = await redis.zscore(
+      RIDER_GEO_FRESHNESS_KEY,
+      riderId,
+    );
+
+    expect(Number(redisTimestamp)).toBe(
+      new Date(recordedAt).getTime(),
+    );
+  });
+
+  it("rejects latitude outside the valid range", async () => {
+    const response = await updateLocation({
+      ...gpsPayload(),
+      latitude: 91,
+    });
+
+    expect(response.status).toBe(400);
+  });
+
+  it("rejects longitude outside the valid range", async () => {
+    const response = await updateLocation({
+      ...gpsPayload(),
+      longitude: -181,
+    });
+
+    expect(response.status).toBe(400);
+  });
+
+  it("rejects non-numeric GPS coordinates", async () => {
+    const response = await updateLocation({
+      ...gpsPayload(),
+      latitude: "invalid" as unknown as number,
+    });
+
+    expect(response.status).toBe(400);
+  });
+
+  it("rejects invalid GPS timestamps", async () => {
+    const response = await updateLocation({
+      ...gpsPayload(),
+      recordedAt: "not-a-date",
+    });
+
+    expect(response.status).toBe(400);
+  });
+
+  it("rejects GPS timestamps too far in the future", async () => {
+    const futureTimestamp = new Date(
+      Date.now() + 60_000,
+    ).toISOString();
+
+    const response = await updateLocation(
+      gpsPayload(futureTimestamp),
+    );
+
+    expect(response.status).toBe(400);
+  });
+
+  it("rejects stale GPS updates", async () => {
+    const firstTimestamp = new Date(
+      Date.now() - 5_000,
+    ).toISOString();
+
+    const staleTimestamp = new Date(
+      Date.now() - 10_000,
+    ).toISOString();
+
+    const firstResponse = await updateLocation(
+      gpsPayload(firstTimestamp),
+    );
+
+    expect(firstResponse.status).toBe(200);
+
+    const staleResponse = await updateLocation(
+      gpsPayload(staleTimestamp),
+    );
+
+    expect(staleResponse.status).toBe(409);
+  });
+
+  it("accepts an identical GPS retry without creating another location record", async () => {
+    const recordedAt = new Date().toISOString();
+    const payload = gpsPayload(recordedAt);
+
+    const firstResponse = await updateLocation(payload);
+    const retryResponse = await updateLocation(payload);
+
+    expect(firstResponse.status).toBe(200);
+    expect(retryResponse.status).toBe(200);
+    expect(retryResponse.body.rider.duplicate).toBe(true);
+
+    const locationCount = await prisma.riderLocation.count({
+      where: { riderId },
+    });
+
+    expect(locationCount).toBe(1);
+  });
+
+  it("rejects conflicting coordinates for an existing timestamp", async () => {
+    const recordedAt = new Date().toISOString();
+
+    const firstResponse = await updateLocation(
+      gpsPayload(recordedAt),
+    );
+
+    expect(firstResponse.status).toBe(200);
+
+    const conflictingResponse = await updateLocation({
+      latitude: 22.5726,
+      longitude: 88.3639,
+      recordedAt,
+    });
+
+    expect(conflictingResponse.status).toBe(409);
+
+    const locationCount = await prisma.riderLocation.count({
+      where: { riderId },
+    });
+
+    expect(locationCount).toBe(1);
+  });
+
+  it("rejects GPS updates for another rider's ID", async () => {
+    const response = await updateLocation(
+      gpsPayload(),
+      randomUUID(),
+    );
+
+    expect(response.status).toBe(404);
+  });
+
+  it("rejects customer attempts to submit rider GPS updates", async () => {
+    const response = await updateLocation(
+      gpsPayload(),
+      riderId,
+      customerToken,
+    );
+
+    expect(response.status).toBe(403);
   });
 });
