@@ -1,7 +1,7 @@
 
 import express from "express";
-
 import authRoutes from "./modules/auth/auth.routes";
+import riderRoutes from "./modules/riders/rider.routes";
 import orderRoutes from "./modules/orders/order.routes";
 import paymentRoutes from "./modules/payments/payment.routes";
 
@@ -17,7 +17,7 @@ app.use(
   paymentRoutes,
 );
 
-// Existing JSON middleware for the remaining APIs.
+// Parse JSON bodies for the remaining APIs.
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
@@ -29,5 +29,6 @@ app.get("/health", (_req, res) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/riders", riderRoutes);
 
 export default app;
