@@ -4,6 +4,7 @@ import {
   redis,
   ensureRedisConnection,
 } from "../../config/redis";
+import { enqueueDispatchRetry } from "../../queues/dispatch.queue";
 
 import type {
   UpdateAvailabilityInput,
@@ -16,11 +17,12 @@ const RIDER_GEO_FRESHNESS_KEY = "tomato:riders:geo:freshness";
 const MAX_FUTURE_TIMESTAMP_MS = 30_000;
 const RIDER_OFFLINE_THRESHOLD_MS = 60_000;
 
+const TRANSACTION_MAX_WAIT_MS = 10_000;
+const TRANSACTION_TIMEOUT_MS = 20_000;
+
 /**
  * Atomically updates Redis GEO only when the incoming
  * timestamp is not older than the indexed timestamp.
- *
- * Equal timestamps are allowed for safe retries.
  */
 const SYNC_RIDER_GEO_SCRIPT = `
 local geoKey = KEYS[1]
@@ -69,6 +71,10 @@ export class RiderServiceError extends Error {
   }
 }
 
+// --------------------------------------------------
+// RIDER PROFILE
+// --------------------------------------------------
+
 export async function getRiderProfile(userId: string) {
   const rider = await prisma.rider.findUnique({
     where: { userId },
@@ -94,56 +100,594 @@ export async function getRiderProfile(userId: string) {
   return rider;
 }
 
+// --------------------------------------------------
+// RIDER AVAILABILITY
+// --------------------------------------------------
+
 export async function updateRiderAvailability(
   userId: string,
   input: UpdateAvailabilityInput,
 ) {
-  const rider = await prisma.rider.findUnique({
-    where: { userId },
+  return prisma.$transaction(
+    async (tx) => {
+      // Acquire the same rider-row lock used by offer acceptance.
+      const lockedRiders = await tx.$queryRaw<
+        Array<{ id: string }>
+      >`
+        SELECT id
+        FROM "Rider"
+        WHERE "userId" = ${userId}::uuid
+        FOR UPDATE
+      `;
+
+      const lockedRider = lockedRiders[0];
+
+      if (!lockedRider) {
+        throw new RiderServiceError(
+          "Rider profile not found",
+          404,
+        );
+      }
+
+      // Read the latest capacity values after acquiring the lock.
+      const rider = await tx.rider.findUnique({
+        where: { id: lockedRider.id },
+        select: {
+          id: true,
+          isAvailable: true,
+          capacity: true,
+          activeOrders: true,
+        },
+      });
+
+      if (!rider) {
+        throw new RiderServiceError(
+          "Rider profile not found",
+          404,
+        );
+      }
+
+      if (
+        input.isAvailable &&
+        rider.activeOrders >= rider.capacity
+      ) {
+        throw new RiderServiceError(
+          "Rider has reached maximum delivery capacity",
+          409,
+        );
+      }
+
+      return tx.rider.update({
+        where: { id: rider.id },
+        data: {
+          isAvailable: input.isAvailable,
+        },
+        select: {
+          id: true,
+          isAvailable: true,
+          capacity: true,
+          activeOrders: true,
+          lastSeenAt: true,
+          updatedAt: true,
+        },
+      });
+    },
+    {
+      maxWait: TRANSACTION_MAX_WAIT_MS,
+      timeout: TRANSACTION_TIMEOUT_MS,
+    },
+  );
+}
+
+// --------------------------------------------------
+// RIDER OFFERS
+// --------------------------------------------------
+
+/**
+ * Lists active, unexpired offers belonging to the
+ * authenticated rider.
+ */
+export async function getRiderOffers(
+  userId: string,
+  requestedRiderId: string,
+) {
+  const rider = await prisma.rider.findFirst({
+    where: {
+      id: requestedRiderId,
+      userId,
+    },
     select: {
       id: true,
-      isAvailable: true,
-      capacity: true,
-      activeOrders: true,
     },
   });
 
   if (!rider) {
     throw new RiderServiceError(
-      "Rider profile not found",
+      "Rider profile not found or access denied",
       404,
     );
   }
 
-  if (
-    input.isAvailable &&
-    rider.activeOrders >= rider.capacity
-  ) {
+  const now = new Date();
+
+  // Expire overdue offers before returning the list.
+  await prisma.dispatchOffer.updateMany({
+    where: {
+      riderId: rider.id,
+      status: "PENDING",
+      expiresAt: { lte: now },
+    },
+    data: {
+      status: "EXPIRED",
+    },
+  });
+
+  const offers = await prisma.dispatchOffer.findMany({
+    where: {
+      riderId: rider.id,
+      status: "PENDING",
+      expiresAt: { gt: now },
+    },
+    orderBy: {
+      createdAt: "desc",
+    },
+    select: {
+      id: true,
+      orderId: true,
+      expiresAt: true,
+      createdAt: true,
+      order: {
+        select: {
+          id: true,
+          status: true,
+          total: true,
+          createdAt: true,
+        },
+      },
+    },
+  });
+
+  return offers.map((offer) => ({
+    offer_id: offer.id,
+    order_id: offer.orderId,
+    expires_at: offer.expiresAt,
+    created_at: offer.createdAt,
+    order: offer.order,
+  }));
+}
+
+// --------------------------------------------------
+// ACCEPT OFFER
+// --------------------------------------------------
+
+/**
+ * Accepts an offer safely.
+ *
+ * Lock order:
+ * 1. Order row
+ * 2. Rider row
+ *
+ * This serializes competing acceptances and protects
+ * rider capacity across different orders.
+ */
+export async function acceptRiderOffer(
+  userId: string,
+  requestedRiderId: string,
+  offerId: string,
+) {
+  const result = await prisma.$transaction(
+    async (tx) => {
+      const initialOffer =
+        await tx.dispatchOffer.findUnique({
+          where: { id: offerId },
+          select: {
+            id: true,
+            orderId: true,
+            riderId: true,
+          },
+        });
+
+      if (
+        !initialOffer ||
+        initialOffer.riderId !== requestedRiderId
+      ) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      // Lock the order first.
+      const lockedOrders = await tx.$queryRaw<
+        Array<{ id: string }>
+      >`
+        SELECT id
+        FROM "Order"
+        WHERE id = ${initialOffer.orderId}::uuid
+        FOR UPDATE
+      `;
+
+      if (lockedOrders.length === 0) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      // Lock the authenticated rider.
+      const lockedRiders = await tx.$queryRaw<
+        Array<{ id: string }>
+      >`
+        SELECT id
+        FROM "Rider"
+        WHERE id = ${requestedRiderId}::uuid
+          AND "userId" = ${userId}::uuid
+        FOR UPDATE
+      `;
+
+      if (lockedRiders.length === 0) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      const rider = await tx.rider.findUnique({
+        where: { id: requestedRiderId },
+        select: {
+          id: true,
+          isAvailable: true,
+          capacity: true,
+          activeOrders: true,
+          lastSeenAt: true,
+        },
+      });
+
+      if (!rider) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      const offer = await tx.dispatchOffer.findUnique({
+        where: { id: offerId },
+        select: {
+          id: true,
+          orderId: true,
+          riderId: true,
+          status: true,
+          expiresAt: true,
+        },
+      });
+
+      if (
+        !offer ||
+        offer.riderId !== rider.id ||
+        offer.orderId !== initialOffer.orderId
+      ) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      if (offer.status !== "PENDING") {
+        return { outcome: "NOT_PENDING" as const };
+      }
+
+      // Calculate time only after acquiring both locks.
+      // Waiting for another transaction must not extend an offer.
+      const now = new Date();
+      const freshnessCutoff = new Date(
+        now.getTime() - RIDER_OFFLINE_THRESHOLD_MS,
+      );
+
+      if (offer.expiresAt <= now) {
+        await tx.dispatchOffer.update({
+          where: { id: offer.id },
+          data: { status: "EXPIRED" },
+        });
+
+        return {
+          outcome: "EXPIRED" as const,
+          orderId: offer.orderId,
+          offerId: offer.id,
+        };
+      }
+
+      const order = await tx.order.findUnique({
+        where: { id: offer.orderId },
+        select: {
+          id: true,
+          status: true,
+          payment: {
+            select: {
+              status: true,
+            },
+          },
+          assignment: {
+            select: {
+              id: true,
+            },
+          },
+        },
+      });
+
+      if (!order || order.status !== "READY") {
+        return { outcome: "ORDER_NOT_READY" as const };
+      }
+
+      if (order.payment?.status !== "SUCCEEDED") {
+        return {
+          outcome: "PAYMENT_NOT_SUCCESSFUL" as const,
+        };
+      }
+
+      if (order.assignment) {
+        return { outcome: "ALREADY_ASSIGNED" as const };
+      }
+
+      if (
+        !rider.isAvailable ||
+        rider.activeOrders >= rider.capacity
+      ) {
+        return { outcome: "CAPACITY_REACHED" as const };
+      }
+
+      if (
+        !rider.lastSeenAt ||
+        rider.lastSeenAt < freshnessCutoff ||
+        rider.lastSeenAt > now
+      ) {
+        return { outcome: "RIDER_OFFLINE" as const };
+      }
+
+      // Guarded atomic capacity increment.
+      const capacityUpdate = await tx.rider.updateMany({
+        where: {
+          id: rider.id,
+          isAvailable: true,
+          activeOrders: {
+            lt: rider.capacity,
+          },
+          lastSeenAt: {
+            gte: freshnessCutoff,
+            lte: now,
+          },
+        },
+        data: {
+          activeOrders: {
+            increment: 1,
+          },
+          ...(rider.activeOrders + 1 >= rider.capacity
+            ? { isAvailable: false }
+            : {}),
+        },
+      });
+
+      if (capacityUpdate.count !== 1) {
+        return { outcome: "CAPACITY_REACHED" as const };
+      }
+
+      // Database unique constraint on orderId protects
+      // against duplicate assignments.
+      const assignment =
+        await tx.deliveryAssignment.create({
+          data: {
+            orderId: order.id,
+            riderId: rider.id,
+            status: "ACTIVE",
+          },
+          select: {
+            id: true,
+            orderId: true,
+            riderId: true,
+            status: true,
+            assignedAt: true,
+          },
+        });
+
+      await tx.dispatchOffer.update({
+        where: { id: offer.id },
+        data: { status: "ACCEPTED" },
+      });
+
+      // Invalidate every other pending offer for this order.
+      await tx.dispatchOffer.updateMany({
+        where: {
+          orderId: order.id,
+          status: "PENDING",
+          id: { not: offer.id },
+        },
+        data: {
+          status: "EXPIRED",
+        },
+      });
+
+      return {
+        outcome: "ACCEPTED" as const,
+        assignment,
+      };
+    },
+    {
+      maxWait: TRANSACTION_MAX_WAIT_MS,
+      timeout: TRANSACTION_TIMEOUT_MS,
+    },
+  );
+
+  if (result.outcome === "ACCEPTED") {
+    return result.assignment;
+  }
+
+  if (result.outcome === "EXPIRED") {
+    await enqueueDispatchRetry(
+      result.orderId,
+      `expired-before-accept-${result.offerId}`,
+    );
+  }
+
+  if (result.outcome === "NOT_FOUND") {
     throw new RiderServiceError(
-      "Rider has reached maximum delivery capacity",
+      "Offer or rider not found",
+      404,
+    );
+  }
+
+  const messages: Record<string, string> = {
+    NOT_PENDING: "This offer is no longer pending",
+    EXPIRED: "This offer has expired",
+    ORDER_NOT_READY: "Order is no longer ready for dispatch",
+    PAYMENT_NOT_SUCCESSFUL: "Order payment is not successful",
+    ALREADY_ASSIGNED: "Order has already been assigned",
+    CAPACITY_REACHED: "Rider has reached maximum delivery capacity",
+    RIDER_OFFLINE: "Rider is offline or location is stale",
+  };
+
+  throw new RiderServiceError(
+    messages[result.outcome] ??
+      "Offer could not be accepted",
+    409,
+  );
+}
+
+// --------------------------------------------------
+// REJECT OFFER
+// --------------------------------------------------
+
+/**
+ * Rejects a pending offer and requests another
+ * dispatch attempt for the same order.
+ */
+export async function rejectRiderOffer(
+  userId: string,
+  requestedRiderId: string,
+  offerId: string,
+) {
+  const result = await prisma.$transaction(
+    async (tx) => {
+      const initialOffer =
+        await tx.dispatchOffer.findUnique({
+          where: { id: offerId },
+          select: {
+            id: true,
+            orderId: true,
+            riderId: true,
+          },
+        });
+
+      if (
+        !initialOffer ||
+        initialOffer.riderId !== requestedRiderId
+      ) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      const lockedOrders = await tx.$queryRaw<
+        Array<{ id: string }>
+      >`
+        SELECT id
+        FROM "Order"
+        WHERE id = ${initialOffer.orderId}::uuid
+        FOR UPDATE
+      `;
+
+      if (lockedOrders.length === 0) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      const lockedRiders = await tx.$queryRaw<
+        Array<{ id: string }>
+      >`
+        SELECT id
+        FROM "Rider"
+        WHERE id = ${requestedRiderId}::uuid
+          AND "userId" = ${userId}::uuid
+        FOR UPDATE
+      `;
+
+      if (lockedRiders.length === 0) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      const offer = await tx.dispatchOffer.findUnique({
+        where: { id: offerId },
+        select: {
+          id: true,
+          orderId: true,
+          riderId: true,
+          status: true,
+          expiresAt: true,
+        },
+      });
+
+      if (
+        !offer ||
+        offer.riderId !== requestedRiderId
+      ) {
+        return { outcome: "NOT_FOUND" as const };
+      }
+
+      if (offer.status !== "PENDING") {
+        return { outcome: "NOT_PENDING" as const };
+      }
+
+      const expired = offer.expiresAt <= new Date();
+
+      const updatedStatus = expired
+        ? "EXPIRED" as const
+        : "REJECTED" as const;
+
+      await tx.dispatchOffer.update({
+        where: { id: offer.id },
+        data: {
+          status: updatedStatus,
+        },
+      });
+
+      const order = await tx.order.findUnique({
+        where: { id: offer.orderId },
+        select: {
+          status: true,
+          assignment: {
+            select: { id: true },
+          },
+        },
+      });
+
+      return {
+        outcome: "UPDATED" as const,
+        orderId: offer.orderId,
+        offerId: offer.id,
+        status: updatedStatus,
+        shouldRedispatch:
+          order?.status === "READY" &&
+          !order.assignment,
+      };
+    },
+    {
+      maxWait: TRANSACTION_MAX_WAIT_MS,
+      timeout: TRANSACTION_TIMEOUT_MS,
+    },
+  );
+
+  if (result.outcome === "NOT_FOUND") {
+    throw new RiderServiceError(
+      "Offer or rider not found",
+      404,
+    );
+  }
+
+  if (result.outcome === "NOT_PENDING") {
+    throw new RiderServiceError(
+      "This offer is no longer pending",
       409,
     );
   }
 
-  return prisma.rider.update({
-    where: { id: rider.id },
-    data: {
-      isAvailable: input.isAvailable,
-    },
-    select: {
-      id: true,
-      isAvailable: true,
-      capacity: true,
-      activeOrders: true,
-      lastSeenAt: true,
-      updatedAt: true,
-    },
-  });
+  if (result.shouldRedispatch) {
+    await enqueueDispatchRetry(
+      result.orderId,
+      `offer-rejected-${result.offerId}`,
+    );
+  }
+
+  return {
+    offerId: result.offerId,
+    status: result.status,
+  };
 }
 
+// --------------------------------------------------
+// RIDER GPS LOCATION
+// --------------------------------------------------
+
 /**
- * Accepts a rider GPS update.
- *
  * PostgreSQL is the authoritative location store.
  * Redis GEO is synchronized after the database commits.
  */
@@ -167,7 +711,6 @@ export async function updateRiderLocation(
   }
 
   const result = await prisma.$transaction(async (tx) => {
-    // Lock the rider row to serialize concurrent GPS updates.
     const riders = await tx.$queryRaw<
       Array<{ id: string; lastSeenAt: Date | null }>
     >`
@@ -217,7 +760,6 @@ export async function updateRiderLocation(
           );
         }
 
-        // Identical retry: allow Redis synchronization to be repaired.
         return {
           riderId: requestedRiderId,
           recordedAt: rider.lastSeenAt,
@@ -253,7 +795,7 @@ export async function updateRiderLocation(
     };
   });
 
-  // Synchronize Redis only after PostgreSQL has committed.
+  // Synchronize Redis only after PostgreSQL commits.
   try {
     await ensureRedisConnection();
 
@@ -274,7 +816,10 @@ export async function updateRiderLocation(
       );
     }
   } catch (error) {
-    console.error("Rider GEO synchronization failed:", error);
+    console.error(
+      "Rider GEO synchronization failed:",
+      error,
+    );
 
     throw new RiderServiceError(
       "GPS update was saved, but location synchronization is temporarily unavailable. Retry the same update.",
@@ -287,7 +832,8 @@ export async function updateRiderLocation(
     latitude: result.latitude,
     longitude: result.longitude,
     recordedAt: result.recordedAt,
-    online: Date.now() - result.recordedAt.getTime() <=
+    online:
+      Date.now() - result.recordedAt.getTime() <=
       RIDER_OFFLINE_THRESHOLD_MS,
     duplicate: result.duplicate,
   };

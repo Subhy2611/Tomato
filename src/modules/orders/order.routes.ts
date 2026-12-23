@@ -1,4 +1,3 @@
-
 import { Router } from "express";
 import { UserRole } from "@prisma/client";
 
@@ -19,11 +18,15 @@ router.post(
   createOrderController,
 );
 
-// Restaurant or admin updates order status.
+// Restaurant, assigned rider, or admin updates order status.
 router.post(
   "/:id/status",
   authenticate,
-  authorize(UserRole.RESTAURANT, UserRole.ADMIN),
+  authorize(
+    UserRole.RESTAURANT,
+    UserRole.RIDER,
+    UserRole.ADMIN,
+  ),
   updateOrderStatusController,
 );
 

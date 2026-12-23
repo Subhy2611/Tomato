@@ -6,6 +6,9 @@ import {
   getRiderProfile,
   updateRiderAvailability,
   updateRiderLocation,
+  getRiderOffers,
+  acceptRiderOffer,
+  rejectRiderOffer,
 } from "./rider.service";
 
 import {
@@ -61,9 +64,7 @@ export async function updateRiderAvailabilityController(
       });
     }
 
-    const parsedBody = updateAvailabilitySchema.safeParse(
-      req.body,
-    );
+    const parsedBody = updateAvailabilitySchema.safeParse(req.body);
 
     if (!parsedBody.success) {
       return res.status(400).json({
@@ -112,9 +113,7 @@ export async function updateRiderLocationController(
       });
     }
 
-    const parsedBody = updateRiderLocationSchema.safeParse(
-      req.body,
-    );
+    const parsedBody = updateRiderLocationSchema.safeParse(req.body);
 
     if (!parsedBody.success) {
       return res.status(400).json({
@@ -144,6 +143,124 @@ export async function updateRiderLocationController(
     }
 
     console.error("Update rider location error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
+    });
+  }
+}
+
+export async function getRiderOffersController(
+  req: Request<{ id: string }>,
+  res: Response,
+) {
+  try {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const offers = await getRiderOffers(
+      req.user.id,
+      req.params.id,
+    );
+
+    return res.status(200).json({
+      success: true,
+      offers,
+    });
+  } catch (error) {
+    if (error instanceof RiderServiceError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
+    console.error("Get rider offers error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
+    });
+  }
+}
+
+export async function acceptRiderOfferController(
+  req: Request<{ id: string; offerId: string }>,
+  res: Response,
+) {
+  try {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const result = await acceptRiderOffer(
+      req.user.id,
+      req.params.id,
+      req.params.offerId,
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Offer accepted successfully",
+      ...result,
+    });
+  } catch (error) {
+    if (error instanceof RiderServiceError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
+    console.error("Accept rider offer error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
+    });
+  }
+}
+
+export async function rejectRiderOfferController(
+  req: Request<{ id: string; offerId: string }>,
+  res: Response,
+) {
+  try {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const result = await rejectRiderOffer(
+      req.user.id,
+      req.params.id,
+      req.params.offerId,
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Offer rejected successfully",
+      ...result,
+    });
+  } catch (error) {
+    if (error instanceof RiderServiceError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
+    console.error("Reject rider offer error:", error);
 
     return res.status(500).json({
       success: false,

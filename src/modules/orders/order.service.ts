@@ -308,6 +308,9 @@ const allowedTransitions: Record<OrderStatus, OrderStatus[]> = {
 
 const MAX_TRANSACTION_RETRIES = 3;
 
+const TRANSACTION_MAX_WAIT_MS = 10_000;
+const TRANSACTION_TIMEOUT_MS = 20_000;
+
 export async function updateOrderStatus(
   orderId: string,
   userId: string,
@@ -324,7 +327,7 @@ export async function updateOrderStatus(
     try {
       return await prisma.$transaction(
         async (tx) => {
-          // Lock the order row to serialize concurrent status updates.
+          // Lock the order first to serialize concurrent status updates.
           const orders = await tx.$queryRaw<
             Array<{
               id: string;
@@ -356,16 +359,32 @@ export async function updateOrderStatus(
             );
           }
 
-          // Admin can override restaurant ownership.
-          if (
+          // Preserve restaurant ownership and admin override.
+          if (role === UserRole.RESTAURANT) {
+            if (order.restaurantUserId !== userId) {
+              throw new OrderServiceError(
+                "You cannot update this order",
+                403,
+              );
+            }
+          } else if (
             role !== UserRole.ADMIN &&
-            (
-              role !== UserRole.RESTAURANT ||
-              order.restaurantUserId !== userId
-            )
+            role !== UserRole.RIDER
           ) {
             throw new OrderServiceError(
               "You cannot update this order",
+              403,
+            );
+          }
+
+          // Riders can only perform pickup and delivery transitions.
+          if (
+            role === UserRole.RIDER &&
+            nextStatus !== OrderStatus.PICKED_UP &&
+            nextStatus !== OrderStatus.DELIVERED
+          ) {
+            throw new OrderServiceError(
+              "Riders can only pick up or deliver assigned orders",
               403,
             );
           }
@@ -411,6 +430,116 @@ export async function updateOrderStatus(
             }
           }
 
+          // Pickup and delivery require an active assignment.
+          if (
+            nextStatus === OrderStatus.PICKED_UP ||
+            nextStatus === OrderStatus.DELIVERED
+          ) {
+            const assignment =
+              await tx.deliveryAssignment.findUnique({
+                where: {
+                  orderId,
+                },
+                select: {
+                  id: true,
+                  riderId: true,
+                  status: true,
+                },
+              });
+
+            if (!assignment || assignment.status !== "ACTIVE") {
+              throw new OrderServiceError(
+                "No active rider assignment exists for this order",
+                409,
+              );
+            }
+
+            // Lock rider after order, consistent with dispatch acceptance.
+            const lockedRiders = await tx.$queryRaw<
+              Array<{ id: string }>
+            >`
+              SELECT id
+              FROM "Rider"
+              WHERE id = ${assignment.riderId}::uuid
+              FOR UPDATE
+            `;
+
+            if (lockedRiders.length === 0) {
+              throw new OrderServiceError(
+                "Assigned rider not found",
+                409,
+              );
+            }
+
+            // Verify that the authenticated rider owns this assignment.
+            if (role === UserRole.RIDER) {
+              const rider = await tx.rider.findFirst({
+                where: {
+                  id: assignment.riderId,
+                  userId,
+                },
+                select: {
+                  id: true,
+                },
+              });
+
+              if (!rider) {
+                throw new OrderServiceError(
+                  "This order is not assigned to you",
+                  403,
+                );
+              }
+            }
+
+            // Capacity is released only on delivery completion.
+            if (nextStatus === OrderStatus.DELIVERED) {
+              const completedAt = new Date();
+
+              const completedAssignment =
+                await tx.deliveryAssignment.updateMany({
+                  where: {
+                    id: assignment.id,
+                    orderId,
+                    riderId: assignment.riderId,
+                    status: "ACTIVE",
+                  },
+                  data: {
+                    status: "COMPLETED",
+                    completedAt,
+                  },
+                });
+
+              if (completedAssignment.count !== 1) {
+                throw new OrderServiceError(
+                  "Assignment is no longer active",
+                  409,
+                );
+              }
+
+              // Guard against negative capacity counters.
+              const releasedCapacity = await tx.rider.updateMany({
+                where: {
+                  id: assignment.riderId,
+                  activeOrders: {
+                    gt: 0,
+                  },
+                },
+                data: {
+                  activeOrders: {
+                    decrement: 1,
+                  },
+                },
+              });
+
+              if (releasedCapacity.count !== 1) {
+                throw new OrderServiceError(
+                  "Rider capacity could not be released safely",
+                  409,
+                );
+              }
+            }
+          }
+
           await tx.order.update({
             where: {
               id: orderId,
@@ -439,26 +568,34 @@ export async function updateOrderStatus(
           };
         },
         {
-          maxWait: 10_000,
-          timeout: 15_000,
+          maxWait: TRANSACTION_MAX_WAIT_MS,
+          timeout: TRANSACTION_TIMEOUT_MS,
           isolationLevel:
             Prisma.TransactionIsolationLevel.Serializable,
         },
       );
     } catch (error) {
-      if (
+      // Prisma may expose PostgreSQL serialization failures in two forms:
+      // P2034 directly, or P2010 wrapping PostgreSQL SQLSTATE 40001.
+      const isSerializationConflict =
         error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === "P2034" &&
+        (
+          error.code === "P2034" ||
+          (
+            error.code === "P2010" &&
+            error.meta?.code === "40001"
+          )
+        );
+
+      if (
+        isSerializationConflict &&
         attempt < MAX_TRANSACTION_RETRIES
       ) {
         // Retry serialization conflicts with a bounded attempt count.
         continue;
       }
 
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === "P2034"
-      ) {
+      if (isSerializationConflict) {
         throw new OrderServiceError(
           "Order update conflicted with another request. Please retry.",
           409,

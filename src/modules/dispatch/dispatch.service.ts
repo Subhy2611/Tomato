@@ -47,12 +47,6 @@ export interface DispatchConfig {
   maxCandidates: number;
 }
 
-/**
- * Reads and validates dispatch configuration.
- *
- * The 5 km radius is an implementation default,
- * not a radius specified by the challenge.
- */
 export function getDispatchConfig(): DispatchConfig {
   const radiusKm = Number(
     process.env.DISPATCH_RADIUS_KM ??
@@ -89,10 +83,6 @@ export function getDispatchConfig(): DispatchConfig {
   return { radiusKm, maxCandidates };
 }
 
-/**
- * Converts Redis GEOSEARCH WITHDIST output into
- * a predictable candidate structure.
- */
 export function parseGeoSearchResults(
   result: unknown,
 ): GeoCandidate[] {
@@ -124,10 +114,6 @@ export function parseGeoSearchResults(
   return candidates;
 }
 
-/**
- * Applies PostgreSQL eligibility checks to the Redis
- * nearest-first candidate list without losing its order.
- */
 export function rankEligibleRiders(
   geoCandidates: GeoCandidate[],
   riders: RiderCapacityRecord[],
@@ -163,21 +149,19 @@ export function rankEligibleRiders(
 }
 
 /**
- * Finds nearby riders for a READY order.
+ * Finds nearby eligible riders, excluding riders who have
+ * already received an offer for this order.
  *
- * Redis GEO is used for fast spatial discovery.
- * PostgreSQL remains authoritative for:
- * - order status and payment
- * - rider availability
- * - rider capacity
- * - GPS freshness
+ * Redis returns the complete nearest-first list within the
+ * configured radius. Exclusions are applied before the
+ * candidate limit, avoiding the previous first-50 problem.
  *
- * This function only discovers candidates. It does NOT
- * reserve a rider or create an assignment. Those operations
- * must be revalidated atomically during offer acceptance.
+ * PostgreSQL remains authoritative for rider availability,
+ * capacity and GPS freshness.
  */
 export async function findEligibleRidersForOrder(
   orderId: string,
+  excludedRiderIds: string[] = [],
 ): Promise<DispatchCandidate[]> {
   const config = getDispatchConfig();
 
@@ -239,11 +223,12 @@ export async function findEligibleRidersForOrder(
     "km",
     "ASC",
     "WITHDIST",
-    "COUNT",
-    String(config.maxCandidates),
   );
 
-  const geoCandidates = parseGeoSearchResults(geoResult);
+  const excluded = new Set(excludedRiderIds);
+
+  const geoCandidates = parseGeoSearchResults(geoResult)
+    .filter((candidate) => !excluded.has(candidate.riderId));
 
   if (geoCandidates.length === 0) {
     return [];
@@ -260,9 +245,7 @@ export async function findEligibleRidersForOrder(
 
   const riders = await prisma.rider.findMany({
     where: {
-      id: {
-        in: candidateIds,
-      },
+      id: { in: candidateIds },
       isAvailable: true,
       lastSeenAt: {
         gte: freshnessCutoff,
@@ -277,5 +260,6 @@ export async function findEligibleRidersForOrder(
     },
   });
 
-  return rankEligibleRiders(geoCandidates, riders);
+  return rankEligibleRiders(geoCandidates, riders)
+    .slice(0, config.maxCandidates);
 }

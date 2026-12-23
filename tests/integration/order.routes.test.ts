@@ -25,12 +25,16 @@ describe("Order Status API Integration Tests", () => {
   let restaurantOwnerId: string;
   let anotherRestaurantOwnerId: string;
   let adminId: string;
+  let riderUserId: string;
+  let wrongRiderUserId: string;
   let restaurantId: string;
 
   let customerToken: string;
   let restaurantToken: string;
   let anotherRestaurantToken: string;
   let adminToken: string;
+  let riderToken: string;
+  let wrongRiderToken: string;
 
   const idempotencyKey = () => `route-test-${randomUUID()}`;
 
@@ -86,6 +90,28 @@ describe("Order Status API Integration Tests", () => {
 
     adminId = admin.id;
 
+    const riderUser = await prisma.user.create({
+      data: {
+        name: "Route Test Rider",
+        email: `rider-${randomUUID()}@test.local`,
+        passwordHash: "test-hash",
+        role: "RIDER",
+      },
+    });
+
+    riderUserId = riderUser.id;
+
+    const wrongRiderUser = await prisma.user.create({
+      data: {
+        name: "Wrong Route Test Rider",
+        email: `wrong-rider-${randomUUID()}@test.local`,
+        passwordHash: "test-hash",
+        role: "RIDER",
+      },
+    });
+
+    wrongRiderUserId = wrongRiderUser.id;
+
     const restaurant = await prisma.restaurant.create({
       data: {
         userId: restaurantOwnerId,
@@ -105,6 +131,8 @@ describe("Order Status API Integration Tests", () => {
       "RESTAURANT",
     );
     adminToken = createToken(adminId, "ADMIN");
+    riderToken = createToken(riderUserId, "RIDER");
+    wrongRiderToken = createToken(wrongRiderUserId, "RIDER");
   });
 
   afterEach(async () => {
@@ -151,6 +179,14 @@ describe("Order Status API Integration Tests", () => {
       },
     });
 
+    await prisma.rider.deleteMany({
+      where: {
+        userId: {
+          in: [riderUserId, wrongRiderUserId],
+        },
+      },
+    });
+
     await prisma.restaurant.deleteMany({
       where: { id: restaurantId },
     });
@@ -163,6 +199,8 @@ describe("Order Status API Integration Tests", () => {
             restaurantOwnerId,
             anotherRestaurantOwnerId,
             adminId,
+            riderUserId,
+            wrongRiderUserId,
           ],
         },
       },
@@ -190,6 +228,46 @@ describe("Order Status API Integration Tests", () => {
     expect(response.status).toBe(201);
 
     return response.body.order.id as string;
+  };
+
+  const createAssignedOrder = async (
+    initialStatus: "READY" | "PICKED_UP" = "READY",
+  ) => {
+    const orderId = await createTestOrder();
+
+    await prisma.payment.update({
+      where: { orderId },
+      data: { status: "SUCCEEDED" },
+    });
+
+    await prisma.order.update({
+      where: { id: orderId },
+      data: { status: initialStatus },
+    });
+
+    const rider = await prisma.rider.create({
+      data: {
+        userId: riderUserId,
+        isAvailable: true,
+        capacity: 2,
+        activeOrders: 1,
+        lastSeenAt: new Date(),
+      },
+    });
+
+    const assignment = await prisma.deliveryAssignment.create({
+      data: {
+        orderId,
+        riderId: rider.id,
+        status: "ACTIVE",
+      },
+    });
+
+    return {
+      orderId,
+      riderId: rider.id,
+      assignmentId: assignment.id,
+    };
   };
 
   it("rejects requests without authentication", async () => {
@@ -321,5 +399,130 @@ describe("Order Status API Integration Tests", () => {
 
     expect(response.status).toBe(200);
     expect(response.body.order.status).toBe("ACCEPTED");
+  });
+
+  // M4.13 — Pickup lifecycle.
+  it("allows the assigned rider to pick up a READY order", async () => {
+    const { orderId, riderId, assignmentId } =
+      await createAssignedOrder("READY");
+
+    const response = await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set("Authorization", `Bearer ${riderToken}`)
+      .send({ status: "PICKED_UP" });
+
+    expect(response.status).toBe(200);
+    expect(response.body.order.status).toBe("PICKED_UP");
+
+    const [assignment, rider] = await Promise.all([
+      prisma.deliveryAssignment.findUniqueOrThrow({
+        where: { id: assignmentId },
+      }),
+      prisma.rider.findUniqueOrThrow({
+        where: { id: riderId },
+      }),
+    ]);
+
+    expect(assignment.status).toBe("ACTIVE");
+    expect(assignment.completedAt).toBeNull();
+    expect(rider.activeOrders).toBe(1);
+  });
+
+  // M4.13 — Delivery completion and capacity release.
+  it("completes the assignment and releases rider capacity on delivery", async () => {
+    const { orderId, riderId, assignmentId } =
+      await createAssignedOrder("PICKED_UP");
+
+    const response = await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set("Authorization", `Bearer ${riderToken}`)
+      .send({ status: "DELIVERED" });
+
+    expect(response.status).toBe(200);
+    expect(response.body.order.status).toBe("DELIVERED");
+
+    const [assignment, rider, order] = await Promise.all([
+      prisma.deliveryAssignment.findUniqueOrThrow({
+        where: { id: assignmentId },
+      }),
+      prisma.rider.findUniqueOrThrow({
+        where: { id: riderId },
+      }),
+      prisma.order.findUniqueOrThrow({
+        where: { id: orderId },
+      }),
+    ]);
+
+    expect(order.status).toBe("DELIVERED");
+    expect(assignment.status).toBe("COMPLETED");
+    expect(assignment.completedAt).toBeInstanceOf(Date);
+    expect(rider.activeOrders).toBe(0);
+  });
+
+  // M4.13 — Rider ownership.
+  it("rejects a rider who is not assigned to the order", async () => {
+    const { orderId, riderId, assignmentId } =
+      await createAssignedOrder("READY");
+
+    const response = await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set("Authorization", `Bearer ${wrongRiderToken}`)
+      .send({ status: "PICKED_UP" });
+
+    expect(response.status).toBe(403);
+
+    const [order, assignment, rider] = await Promise.all([
+      prisma.order.findUniqueOrThrow({
+        where: { id: orderId },
+      }),
+      prisma.deliveryAssignment.findUniqueOrThrow({
+        where: { id: assignmentId },
+      }),
+      prisma.rider.findUniqueOrThrow({
+        where: { id: riderId },
+      }),
+    ]);
+
+    expect(order.status).toBe("READY");
+    expect(assignment.status).toBe("ACTIVE");
+    expect(rider.activeOrders).toBe(1);
+  });
+
+  // M4.13 — Concurrent duplicate delivery protection.
+  it("releases rider capacity only once for concurrent delivery requests", async () => {
+    const { orderId, riderId, assignmentId } =
+      await createAssignedOrder("PICKED_UP");
+
+    const sendDeliveryRequest = () =>
+      request(app)
+        .post(`/api/orders/${orderId}/status`)
+        .set("Authorization", `Bearer ${riderToken}`)
+        .send({ status: "DELIVERED" });
+
+    const responses = await Promise.all([
+      sendDeliveryRequest(),
+      sendDeliveryRequest(),
+    ]);
+
+    expect(
+      responses.filter((response) => response.status === 200),
+    ).toHaveLength(1);
+
+    const [assignment, rider, order] = await Promise.all([
+      prisma.deliveryAssignment.findUniqueOrThrow({
+        where: { id: assignmentId },
+      }),
+      prisma.rider.findUniqueOrThrow({
+        where: { id: riderId },
+      }),
+      prisma.order.findUniqueOrThrow({
+        where: { id: orderId },
+      }),
+    ]);
+
+    expect(order.status).toBe("DELIVERED");
+    expect(assignment.status).toBe("COMPLETED");
+    expect(assignment.completedAt).toBeInstanceOf(Date);
+    expect(rider.activeOrders).toBe(0);
   });
 });
