@@ -213,6 +213,7 @@ model OutboxEvent {
   attempts    Int          @default(0)
   createdAt   DateTime     @default(now())
   publishedAt DateTime?
+  lockedAt DateTime?
 
   @@index([status, createdAt])
 }
