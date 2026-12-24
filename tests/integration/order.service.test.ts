@@ -537,6 +537,107 @@ describe("Order Service Integration Tests", () => {
     }
   });
 
+  // --------------------------------------------------
+  // DELIVERY LIFECYCLE REGRESSION TEST
+  // --------------------------------------------------
+
+  it("releases rider capacity on delivery without changing availability preference", async () => {
+    const order = await createTestOrder();
+
+    await markPaymentSuccessful(order.id);
+
+    await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "ACCEPTED" },
+    );
+
+    await updateOrderStatus(
+      order.id,
+      restaurantOwnerId,
+      "RESTAURANT",
+      { status: "READY" },
+    );
+
+    const riderUser = await prisma.user.create({
+      data: {
+        name: "Test Delivery Rider",
+        email: `delivery-rider-${randomUUID()}@test.local`,
+        passwordHash: "test-hash",
+        role: "RIDER",
+      },
+    });
+
+    const rider = await prisma.rider.create({
+      data: {
+        userId: riderUser.id,
+        capacity: 2,
+        activeOrders: 1,
+        isAvailable: false,
+      },
+    });
+
+    try {
+      await prisma.deliveryAssignment.create({
+        data: {
+          orderId: order.id,
+          riderId: rider.id,
+          status: "ACTIVE",
+        },
+      });
+
+      await updateOrderStatus(
+        order.id,
+        adminId,
+        "ADMIN",
+        { status: "PICKED_UP" },
+      );
+
+      const result = await updateOrderStatus(
+        order.id,
+        adminId,
+        "ADMIN",
+        { status: "DELIVERED" },
+      );
+
+      expect(result.status).toBe("DELIVERED");
+
+      const updatedRider = await prisma.rider.findUnique({
+        where: { id: rider.id },
+      });
+
+      const updatedAssignment =
+        await prisma.deliveryAssignment.findUnique({
+          where: { orderId: order.id },
+        });
+
+      expect(updatedRider?.activeOrders).toBe(0);
+
+      // Delivery must not override the rider's offline preference.
+      expect(updatedRider?.isAvailable).toBe(false);
+
+      expect(updatedAssignment?.status).toBe("COMPLETED");
+      expect(updatedAssignment?.completedAt).not.toBeNull();
+    } finally {
+      await prisma.deliveryAssignment.deleteMany({
+        where: { orderId: order.id },
+      });
+
+      await prisma.rider.delete({
+        where: { id: rider.id },
+      });
+
+      await prisma.user.delete({
+        where: { id: riderUser.id },
+      });
+    }
+  });
+
+  // --------------------------------------------------
+  // OUTBOX EVENT TESTS
+  // --------------------------------------------------
+
   it("creates one outbox event when an order becomes READY", async () => {
     const order = await createTestOrder();
 
