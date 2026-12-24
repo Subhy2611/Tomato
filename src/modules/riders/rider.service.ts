@@ -5,6 +5,7 @@ import {
   ensureRedisConnection,
 } from "../../config/redis";
 import { enqueueDispatchRetry } from "../../queues/dispatch.queue";
+import { publishTrackingEvent } from "../tracking/tracking.events";
 
 import type {
   UpdateAvailabilityInput,
@@ -753,6 +754,7 @@ export async function updateRiderLocation(
     };
   });
 
+  // Synchronize the committed location with Redis GEO.
   try {
     await ensureRedisConnection();
 
@@ -784,14 +786,65 @@ export async function updateRiderLocation(
     );
   }
 
+  // A future-dated location must not be considered online.
+  const locationAgeMs =
+    Date.now() - result.recordedAt.getTime();
+
+  const online =
+    locationAgeMs >= 0 &&
+    locationAgeMs <= RIDER_OFFLINE_THRESHOLD_MS;
+
+  // Publish location updates to every order currently assigned
+  // to this rider. Duplicate retries may re-publish an event
+  // if an earlier Pub/Sub attempt failed.
+  try {
+    const activeAssignments =
+      await prisma.deliveryAssignment.findMany({
+        where: {
+          riderId: result.riderId,
+          status: "ACTIVE",
+        },
+        select: {
+          orderId: true,
+        },
+      });
+
+    await Promise.all(
+      activeAssignments.map(({ orderId }) =>
+        publishTrackingEvent(
+          orderId,
+          "LOCATION_UPDATED",
+          {
+            riderId: result.riderId,
+            latitude: result.latitude,
+            longitude: result.longitude,
+            recordedAt: result.recordedAt.toISOString(),
+            online,
+            duplicate: result.duplicate,
+          },
+        ).catch((error) => {
+          console.error(
+            `Failed to publish tracking update for order ${orderId}:`,
+            error,
+          );
+        }),
+      ),
+    );
+  } catch (error) {
+    // Tracking is best-effort: a Pub/Sub failure must not
+    // turn an already committed GPS update into an API failure.
+    console.error(
+      "Failed to retrieve active assignments for tracking:",
+      error,
+    );
+  }
+
   return {
     riderId: result.riderId,
     latitude: result.latitude,
     longitude: result.longitude,
     recordedAt: result.recordedAt,
-    online:
-      Date.now() - result.recordedAt.getTime() <=
-      RIDER_OFFLINE_THRESHOLD_MS,
+    online,
     duplicate: result.duplicate,
   };
 }

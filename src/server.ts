@@ -13,6 +13,11 @@ import {
   closeDispatchWorker,
 } from "./workers/dispatch.worker";
 
+import { closeTrackingEvents } from "./modules/tracking/tracking.events";
+import {
+  closeTrackingConnections,
+} from "./modules/tracking/tracking.controller";
+
 const PORT = Number(process.env.PORT) || 3000;
 const OUTBOX_POLL_INTERVAL_MS = 1_000;
 
@@ -22,10 +27,8 @@ let outboxPublishInFlight: Promise<void> | null = null;
 const server = app.listen(PORT, () => {
   console.log(`Tomato Live API running on port ${PORT}`);
 
-  // Start asynchronous dispatch processing.
   startDispatchWorker();
 
-  // Publish committed outbox events without blocking API requests.
   void publishOutbox();
 });
 
@@ -83,12 +86,11 @@ async function shutdown(signal: string): Promise<void> {
     `${signal} received. Shutting down Tomato Live...`,
   );
 
-  // Stop scheduling new outbox publishing passes.
   clearInterval(outboxTimer);
 
   try {
-    // Stop accepting new HTTP requests and wait for active requests.
-    await new Promise<void>((resolve, reject) => {
+    // Stop accepting new HTTP requests.
+    const serverClosed = new Promise<void>((resolve, reject) => {
       server.close((error) => {
         if (error) {
           reject(error);
@@ -98,23 +100,30 @@ async function shutdown(signal: string): Promise<void> {
       });
     });
 
-    // Allow an already-running publishing pass to finish.
+    // Release long-lived SSE connections so server.close() can finish.
+    closeTrackingConnections();
+
+    await serverClosed;
+
+    // Wait for an already-running outbox publishing pass.
     if (outboxPublishInFlight) {
       await outboxPublishInFlight;
     }
+
+    // Close the dedicated tracking subscriber before shared Redis.
+    await closeTrackingEvents();
 
     // Stop dispatch processing before closing its queue.
     await closeDispatchWorker();
     await closeDispatchQueue();
 
-    // Close the application's Redis connection.
+    // Close the application's shared Redis connection.
     if (redis.status === "ready") {
       await redis.quit();
     } else {
       redis.disconnect();
     }
 
-    // Disconnect PostgreSQL through Prisma.
     await prisma.$disconnect();
 
     console.log("Tomato Live shut down cleanly.");

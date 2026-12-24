@@ -9,6 +9,7 @@ import {
 } from "@prisma/client";
 
 import { prisma } from "../../database/prisma";
+import { publishTrackingEvent } from "../tracking/tracking.events";
 
 import type { CreateOrderInput } from "./order.schemas";
 import type { UpdateOrderStatusInput } from "./order-status.schemas";
@@ -325,7 +326,7 @@ export async function updateOrderStatus(
     attempt++
   ) {
     try {
-      return await prisma.$transaction(
+      const result = await prisma.$transaction(
         async (tx) => {
           // Lock the order first to serialize concurrent status updates.
           const orders = await tx.$queryRaw<
@@ -574,6 +575,25 @@ export async function updateOrderStatus(
             Prisma.TransactionIsolationLevel.Serializable,
         },
       );
+
+      // Publish only after the transaction has committed.
+      // A tracking outage must not change the committed API result.
+      try {
+        await publishTrackingEvent(
+          result.id,
+          "ORDER_STATUS_UPDATED",
+          {
+            status: result.status,
+          },
+        );
+      } catch (publishError) {
+        console.error(
+          "Failed to publish order status tracking update:",
+          publishError,
+        );
+      }
+
+      return result;
     } catch (error) {
       // Prisma may expose PostgreSQL serialization failures in two forms:
       // P2034 directly, or P2010 wrapping PostgreSQL SQLSTATE 40001.
@@ -611,6 +631,10 @@ export async function updateOrderStatus(
     409,
   );
 }
+
+// --------------------------------------------------
+// GET ORDER
+// --------------------------------------------------
 
 export async function getOrderById(
   orderId: string,

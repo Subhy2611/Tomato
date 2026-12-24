@@ -1,5 +1,4 @@
-
-import { Router } from "express";
+﻿import { Router } from "express";
 import { UserRole } from "@prisma/client";
 
 import { authenticate, authorize } from "../auth/auth.middleware";
@@ -10,6 +9,8 @@ import {
   getOrderController,
 } from "./order.controller";
 
+import { trackOrderController } from "../tracking/tracking.controller";
+
 const router = Router();
 
 router.post(
@@ -17,6 +18,13 @@ router.post(
   authenticate,
   authorize(UserRole.CUSTOMER),
   createOrderController,
+);
+
+router.get(
+  "/:id/track",
+  authenticate,
+  authorize(UserRole.CUSTOMER),
+  trackOrderController,
 );
 
 router.get(
