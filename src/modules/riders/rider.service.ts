@@ -398,8 +398,9 @@ export async function acceptRiderOffer(
         return { outcome: "RIDER_OFFLINE" as const };
       }
 
-      // Atomically increment active orders and mark the
-      // rider unavailable when this assignment fills capacity.
+      // Capacity is enforced independently of the rider's
+      // availability preference. Do not automatically change
+      // isAvailable when the rider reaches maximum capacity.
       const capacityUpdate = await tx.rider.updateMany({
         where: {
           id: rider.id,
@@ -416,9 +417,6 @@ export async function acceptRiderOffer(
           activeOrders: {
             increment: 1,
           },
-          ...(rider.activeOrders + 1 >= rider.capacity
-            ? { isAvailable: false }
-            : {}),
         },
       });
 

@@ -458,6 +458,9 @@ describe("Rider Offer Integration Tests", () => {
     });
 
     expect(assignments).toBe(1);
-    expect(updatedRider?.isAvailable).toBe(false);
+
+    // Reaching capacity must not overwrite the rider's
+    // availability preference.
+    expect(updatedRider?.isAvailable).toBe(true);
   });
 });
