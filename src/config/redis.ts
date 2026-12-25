@@ -1,6 +1,8 @@
 
 import Redis, { type RedisOptions } from "ioredis";
 
+const redisUrl = process.env.REDIS_URL;
+
 const redisHost = process.env.REDIS_HOST || "127.0.0.1";
 const redisPort = Number(process.env.REDIS_PORT || 6379);
 const redisPassword = process.env.REDIS_PASSWORD || undefined;
@@ -10,9 +12,6 @@ if (!Number.isInteger(redisPort) || redisPort < 1 || redisPort > 65535) {
 }
 
 const baseRedisOptions: RedisOptions = {
-  host: redisHost,
-  port: redisPort,
-  password: redisPassword,
   lazyConnect: true,
   enableReadyCheck: true,
   maxRetriesPerRequest: 2,
@@ -22,16 +21,33 @@ const baseRedisOptions: RedisOptions = {
 };
 
 /**
- * Shared application Redis connection.
- * Used for GEO operations and other application-level Redis commands.
+ * Creates a Redis connection using either a hosted Redis URL
+ * or the existing local host/port/password configuration.
+ *
+ * rediss:// URLs enable TLS through ioredis.
  */
-export const redis = new Redis(baseRedisOptions);
+function createRedisConnection(options: RedisOptions): Redis {
+  if (redisUrl) {
+    return new Redis(redisUrl, options);
+  }
+
+  return new Redis({
+    ...options,
+    host: redisHost,
+    port: redisPort,
+    password: redisPassword,
+  });
+}
+
+/**
+ * Shared application Redis connection.
+ */
+export const redis = createRedisConnection(baseRedisOptions);
 
 let connectionPromise: Promise<void> | null = null;
 
 /**
  * Ensures the shared Redis connection is ready.
- * Concurrent callers reuse the same connection attempt.
  */
 export async function ensureRedisConnection(): Promise<void> {
   if (redis.status === "ready") {
@@ -73,10 +89,10 @@ export async function ensureRedisConnection(): Promise<void> {
 
 /**
  * Creates an independent Redis connection for BullMQ.
- * BullMQ workers require maxRetriesPerRequest to be null.
+ * BullMQ requires maxRetriesPerRequest to be null.
  */
-export function createBullMQRedisConnection() {
-  return new Redis({
+export function createBullMQRedisConnection(): Redis {
+  return createRedisConnection({
     ...baseRedisOptions,
     maxRetriesPerRequest: null,
   });
