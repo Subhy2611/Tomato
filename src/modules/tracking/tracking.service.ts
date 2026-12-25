@@ -1,4 +1,5 @@
-﻿import { prisma } from "../../database/prisma";
+﻿
+import { prisma } from "../../database/prisma";
 import { calculateDeliveryEta } from "./tracking.eta";
 
 const RIDER_OFFLINE_THRESHOLD_MS = 60_000;
@@ -56,7 +57,12 @@ export async function getTrackingSnapshot(
     throw new TrackingServiceError("Order not found", 404);
   }
 
-  const latestLocation = order.assignment?.rider.locations[0] ?? null;
+  const hasActiveAssignment =
+    order.assignment?.status === "ACTIVE";
+
+  const latestLocation = hasActiveAssignment
+    ? order.assignment?.rider.locations[0] ?? null
+    : null;
 
   const locationAgeMs = latestLocation
     ? Date.now() - latestLocation.recordedAt.getTime()
@@ -84,20 +90,21 @@ export async function getTrackingSnapshot(
   return {
     orderId: order.id,
     orderStatus: order.status,
-    rider: order.assignment
-      ? {
-          id: order.assignment.rider.id,
-          location: latestLocation
-            ? {
-                latitude: latestLocation.latitude,
-                longitude: latestLocation.longitude,
-                recordedAt: latestLocation.recordedAt,
-                online: riderOnline,
-              }
-            : null,
-          eta,
-        }
-      : null,
+    rider:
+      hasActiveAssignment && order.assignment
+        ? {
+            id: order.assignment.rider.id,
+            location: latestLocation
+              ? {
+                  latitude: latestLocation.latitude,
+                  longitude: latestLocation.longitude,
+                  recordedAt: latestLocation.recordedAt,
+                  online: riderOnline,
+                }
+              : null,
+            eta,
+          }
+        : null,
     updatedAt: order.updatedAt,
   };
 }
