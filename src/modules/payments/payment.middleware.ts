@@ -40,7 +40,7 @@ export function verifyPaymentWebhookSignature(
   }
 
   const match = signatureHeader.match(
-    /^(\d{10}),v1=([a-fA-F0-9]{64})$/,
+    /^t=(\d{10}),v1=([a-fA-F0-9]{64})$/,
   );
 
   if (!match) {

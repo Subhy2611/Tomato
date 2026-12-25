@@ -81,7 +81,7 @@ describe("Payment Webhook API Integration Tests", () => {
       .update(rawBody)
       .digest("hex");
 
-    return `${timestamp},v1=${signature}`;
+    return `t=${timestamp},v1=${signature}`;
   };
 
   const sendWebhook = (
