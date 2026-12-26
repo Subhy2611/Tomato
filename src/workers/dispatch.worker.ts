@@ -414,6 +414,7 @@ export function startDispatchWorker(): Worker<
     {
       connection: createBullMQRedisConnection(),
       concurrency: 10,
+      skipVersionCheck: true,
     },
   );
 

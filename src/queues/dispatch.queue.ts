@@ -19,6 +19,7 @@ export const dispatchQueue = new Queue<
   DispatchJobData | OfferExpiryJobData
 >(DISPATCH_QUEUE_NAME, {
   connection: createBullMQRedisConnection(),
+  skipVersionCheck: true,
   defaultJobOptions: {
     attempts: 5,
     backoff: {
